@@ -486,9 +486,72 @@ export function nextActivePlayerId(players: PlayerState[], fromPlayerId: string)
   return null;
 }
 
-function eligibleAfterPlay(room: RoomState, fromPlayerId: string): string | null {
-  const activePlayers = room.players.filter((player) => player.finishedAt === null);
-  if (activePlayers.length <= 1) {
+type PlacementPlayer = Pick<PlayerState, "id" | "seat" | "finishedAt">;
+
+export function ordinalLabel(position: number): string {
+  const teens = position % 100;
+  if (teens >= 11 && teens <= 13) {
+    return `${position}th`;
+  }
+
+  switch (position % 10) {
+    case 1:
+      return `${position}st`;
+    case 2:
+      return `${position}nd`;
+    case 3:
+      return `${position}rd`;
+    default:
+      return `${position}th`;
+  }
+}
+
+export function handPlacements<TPlayer extends PlacementPlayer>(players: TPlayer[], winnerOrder: string[]): TPlayer[] {
+  const playersById = new Map(players.map((player) => [player.id, player]));
+  const seenPlayerIds = new Set<string>();
+  const orderedPlayers: TPlayer[] = [];
+
+  for (const playerId of winnerOrder) {
+    const player = playersById.get(playerId);
+    if (player && !seenPlayerIds.has(playerId)) {
+      orderedPlayers.push(player);
+      seenPlayerIds.add(playerId);
+    }
+  }
+
+  const remainingPlayers = players
+    .filter((player) => !seenPlayerIds.has(player.id))
+    .sort((left, right) => {
+      if (left.finishedAt && right.finishedAt) {
+        return Date.parse(left.finishedAt) - Date.parse(right.finishedAt) || left.seat - right.seat;
+      }
+
+      if (left.finishedAt) {
+        return -1;
+      }
+
+      if (right.finishedAt) {
+        return 1;
+      }
+
+      return left.seat - right.seat;
+    });
+
+  return [...orderedPlayers, ...remainingPlayers];
+}
+
+function placementSummary(room: RoomState): string {
+  return handPlacements(room.players, room.winnerOrder)
+    .map((player, index) => `${ordinalLabel(index + 1)} ${player.name}`)
+    .join(", ");
+}
+
+function isEligibleResponder(room: RoomState, player: PlayerState): boolean {
+  return player.finishedAt === null && player.id !== room.currentTrick?.byPlayerId && !room.passedPlayerIds.includes(player.id);
+}
+
+function nextResponderId(room: RoomState, fromPlayerId: string): string | null {
+  if (!room.currentTrick || !room.players.some((player) => isEligibleResponder(room, player))) {
     return null;
   }
 
@@ -497,12 +560,39 @@ function eligibleAfterPlay(room: RoomState, fromPlayerId: string): string | null
 
   for (let offset = 1; offset <= sorted.length; offset += 1) {
     const candidate = sorted[(currentIndex + offset) % sorted.length];
-    if (candidate.finishedAt === null && !room.passedPlayerIds.includes(candidate.id)) {
+    if (isEligibleResponder(room, candidate)) {
       return candidate.id;
     }
   }
 
   return null;
+}
+
+function clearPile(room: RoomState, fallbackPlayerId: string): RoomState {
+  const leadPlayerId = room.currentTrick?.byPlayerId ?? fallbackPlayerId;
+  const freshLeader = room.players.find((entry) => entry.id === leadPlayerId)?.finishedAt === null
+    ? leadPlayerId
+    : nextActivePlayerId(room.players, leadPlayerId);
+
+  return appendLog(
+    setTurn(
+      {
+        ...room,
+        currentTrick: null,
+        passedPlayerIds: [],
+      },
+      freshLeader,
+    ),
+    `Pile cleared. ${room.players.find((entry) => entry.id === freshLeader)?.name ?? "Next player"} leads.`,
+  );
+}
+
+function clearPileIfSettled(room: RoomState): RoomState {
+  if (room.status !== "active" || !room.currentTrick || room.players.some((player) => isEligibleResponder(room, player))) {
+    return room;
+  }
+
+  return clearPile(room, room.currentTrick.byPlayerId);
 }
 
 function appendLog(room: RoomState, message: string): RoomState {
@@ -675,6 +765,10 @@ export function playCards(room: RoomState, playerId: string, selectedCardIds: st
     throw new Error("The first play of the first hand must include the 3♠.");
   }
 
+  if (room.currentTrick?.byPlayerId === playerId) {
+    throw new Error("You already control this pile. Wait for it to clear before leading again.");
+  }
+
   if (room.currentTrick && !canBeat(room.currentTrick.combo, combo)) {
     throw new Error("Your play does not beat the current combination.");
   }
@@ -731,38 +825,24 @@ export function playCards(room: RoomState, playerId: string, selectedCardIds: st
 
   const activePlayers = nextRoom.players.filter((entry) => entry.finishedAt === null);
   if (activePlayers.length <= 1) {
+    const finishedRoom = {
+      ...nextRoom,
+      status: "finished",
+      previousWinnerPlayerId: nextRoom.winnerOrder[0] ?? playerId,
+    } satisfies RoomState;
+
     return appendLog(
       setTurn(
-        {
-          ...nextRoom,
-          status: "finished",
-          previousWinnerPlayerId: nextRoom.winnerOrder[0] ?? playerId,
-        },
+        finishedRoom,
         null,
       ),
-      `${player.name} wins the hand. Everyone else is out except the last player standing.`,
+      `Hand finished. Placements: ${placementSummary(finishedRoom)}.`,
     );
   }
 
-  const nextPlayerId = eligibleAfterPlay(nextRoom, playerId);
+  const nextPlayerId = nextResponderId(nextRoom, playerId);
   if (!nextPlayerId) {
-    const leadPlayerId = nextRoom.currentTrick?.byPlayerId ?? playerId;
-    const freshLeader = nextRoom.players.find((entry) => entry.id === leadPlayerId)?.finishedAt === null
-      ? leadPlayerId
-      : nextActivePlayerId(nextRoom.players, leadPlayerId);
-
-    return appendLog(
-      setTurn(
-        {
-          ...nextRoom,
-          currentTrick: null,
-          passedPlayerIds: [],
-          previousWinnerPlayerId: nextRoom.previousWinnerPlayerId,
-        },
-        freshLeader,
-      ),
-      `Pile cleared. ${nextRoom.players.find((entry) => entry.id === freshLeader)?.name ?? "Next player"} leads.`,
-    );
+    return clearPile(nextRoom, playerId);
   }
 
   return setTurn(nextRoom, nextPlayerId);
@@ -798,27 +878,12 @@ export function passTurn(room: RoomState, playerId: string, reason: "manual" | "
     reason === "timeout" ? `${player.name} timed out and auto-passed.` : `${player.name} passed.`,
   );
 
-  const nextPlayerId = eligibleAfterPlay(nextRoom, playerId);
+  const nextPlayerId = nextResponderId(nextRoom, playerId);
   if (nextPlayerId) {
     return setTurn(nextRoom, nextPlayerId);
   }
 
-  const leadPlayerId = nextRoom.currentTrick?.byPlayerId ?? playerId;
-  const freshLeader = nextRoom.players.find((entry) => entry.id === leadPlayerId)?.finishedAt === null
-    ? leadPlayerId
-    : nextActivePlayerId(nextRoom.players, leadPlayerId);
-
-  return appendLog(
-    setTurn(
-      {
-        ...nextRoom,
-        currentTrick: null,
-        passedPlayerIds: [],
-      },
-      freshLeader,
-    ),
-    `Pile cleared. ${nextRoom.players.find((entry) => entry.id === freshLeader)?.name ?? "Next player"} leads.`,
-  );
+  return clearPile(nextRoom, playerId);
 }
 
 export function normalizeRoomState(room: RoomState): RoomState {
@@ -858,7 +923,7 @@ export function normalizeRoomState(room: RoomState): RoomState {
 }
 
 export function resolveExpiredTurn(room: RoomState, now = Date.now()): RoomState {
-  let nextRoom = room;
+  let nextRoom = clearPileIfSettled(room);
 
   while (
     nextRoom.status === "active" &&
@@ -879,6 +944,7 @@ export function resolveExpiredTurn(room: RoomState, now = Date.now()): RoomState
 
     const openingCards = lowestOpeningPlay(nextRoom, player);
     nextRoom = appendLog(playCards(nextRoom, player.id, openingCards), `${player.name} timed out, so the table auto-played the lowest legal opener.`);
+    nextRoom = clearPileIfSettled(nextRoom);
   }
 
   return nextRoom;

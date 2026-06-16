@@ -7,6 +7,8 @@ const ROOM_EXPIRY_MS = {
   finished: 1000 * 60 * 60 * 3,
 } as const;
 
+const MAX_MUTATION_ATTEMPTS = 3;
+
 type RoomRow = {
   code: string;
   state: RoomState;
@@ -87,7 +89,6 @@ export async function readRoom(code: string) {
 
 export async function writeRoom(room: RoomState) {
   const supabase = getSupabase();
-
   const updatedRoom = {
     ...room,
     code: room.code.toUpperCase(),
@@ -114,22 +115,54 @@ export async function writeRoom(room: RoomState) {
   return rowToRoom(data as RoomRow);
 }
 
+async function writeRoomIfUnchanged(room: RoomState, expectedUpdatedAt: string) {
+  const supabase = getSupabase();
+  const updatedRoom = {
+    ...room,
+    code: room.code.toUpperCase(),
+    updatedAt: new Date().toISOString(),
+  } satisfies RoomState;
+
+  const { data, error } = await supabase
+    .from("game_rooms")
+    .update({
+      state: updatedRoom,
+      updated_at: updatedRoom.updatedAt,
+    })
+    .eq("code", updatedRoom.code)
+    .eq("updated_at", expectedUpdatedAt)
+    .select("code, state, created_at, updated_at")
+    .maybeSingle();
+
+  if (error) {
+    throw new Error(error.message);
+  }
+
+  return data ? rowToRoom(data as RoomRow) : null;
+}
+
 export async function withRoomMutation<T>(
   code: string,
   mutator: (room: RoomState) => Promise<{ room: RoomState; payload: T }> | { room: RoomState; payload: T },
 ) {
-  const room = await readRoom(code);
-  if (!room) {
-    throw new Error("Room not found.");
+  for (let attempt = 1; attempt <= MAX_MUTATION_ATTEMPTS; attempt += 1) {
+    const room = await readRoom(code);
+    if (!room) {
+      throw new Error("Room not found.");
+    }
+
+    const { room: nextRoom, payload } = await mutator(room);
+    const savedRoom = await writeRoomIfUnchanged(resolveExpiredTurn(nextRoom), room.updatedAt);
+
+    if (savedRoom) {
+      return {
+        room: savedRoom,
+        payload,
+      };
+    }
   }
 
-  const { room: nextRoom, payload } = await mutator(room);
-  const savedRoom = await writeRoom(resolveExpiredTurn(nextRoom));
-
-  return {
-    room: savedRoom,
-    payload,
-  };
+  throw new Error("The room changed while processing that action. Please try again.");
 }
 
 export async function listRooms(): Promise<RoomSummary[]> {

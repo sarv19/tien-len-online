@@ -12,6 +12,8 @@ import {
   comboContainsTwo,
   comboLabel,
   comboTypeLabel,
+  handPlacements,
+  ordinalLabel,
   type Combination,
   type PublicPlayerState,
   type PublicRoomState,
@@ -98,6 +100,15 @@ function cardMiniStack(cards: string[]) {
   return cards.slice(0, 6);
 }
 
+function playerPlacement(room: PublicRoomState, playerId: string) {
+  if (room.status !== "finished" && !room.winnerOrder.includes(playerId)) {
+    return null;
+  }
+
+  const placementIndex = handPlacements(room.players, room.winnerOrder).findIndex((player) => player.id === playerId);
+  return placementIndex === -1 ? null : ordinalLabel(placementIndex + 1);
+}
+
 function CardBackFan({ count }: { count: number }) {
   const visible = Math.min(Math.max(count, 1), 5);
 
@@ -139,6 +150,7 @@ function PlayerSeat({
   const isPassed = room.passedPlayerIds.includes(player.id);
   const showCount = room.settings.showCardCounts;
   const secondsLeft = isTurn ? formatCountdown(room.turnDeadlineAt, nowMs) : null;
+  const placement = playerPlacement(room, player.id);
 
   return (
     <div
@@ -155,6 +167,7 @@ function PlayerSeat({
           </div>
           <div className="mt-1 flex flex-wrap gap-1.5 text-[10px] uppercase tracking-[0.2em] text-white/45 sm:text-[11px]">
             <span>Seat {player.seat + 1}</span>
+            {placement ? <span className="text-emerald-200">{placement}</span> : null}
             {isTurn ? <span className="text-emerald-300">Turn</span> : null}
             {isPassed ? <span className="text-amber-200">Passed</span> : null}
             {player.finishedAt ? <span className="text-sky-200">Out</span> : null}
@@ -215,6 +228,8 @@ export function RoomClient({ code }: RoomClientProps) {
   const tableHasTwo = Boolean(room?.currentTrick && comboContainsTwo(room.currentTrick.combo));
   const secondsLeft = formatCountdown(room?.turnDeadlineAt ?? null, nowMs);
   const currentTurnName = room?.turnPlayerId ? room.players.find((player) => player.id === room.turnPlayerId)?.name ?? "Unknown" : null;
+  const placements = useMemo(() => (room ? handPlacements(room.players, room.winnerOrder) : []), [room]);
+  const winnerName = room?.status === "finished" ? placements[0]?.name : null;
 
   const loadRoom = useCallback(
     async (currentPlayerId: string | null) => {
@@ -441,6 +456,7 @@ export function RoomClient({ code }: RoomClientProps) {
               <span className="rounded-md border border-white/10 bg-black/15 px-3 py-1">Players seated: {room.players.length}/4</span>
               <span className="rounded-md border border-white/10 bg-black/15 px-3 py-1">Hand {room.handNumber}</span>
               <span className="rounded-md border border-white/10 bg-black/15 px-3 py-1">Current requirement: {comboTypeLabel(room.currentTrick?.combo ?? null)}</span>
+              {winnerName ? <span className="rounded-md border border-sky-300/20 bg-sky-400/10 px-3 py-1 text-sky-100">Winner: {winnerName}</span> : null}
               {currentTurnName ? <span className="rounded-md border border-emerald-300/20 bg-emerald-400/10 px-3 py-1 text-emerald-200">On the clock: {currentTurnName}{secondsLeft !== null ? ` · ${secondsLeft}s` : ""}</span> : null}
             </div>
           </div>
@@ -736,6 +752,25 @@ export function RoomClient({ code }: RoomClientProps) {
                         </button>
                       </div>
                     </div>
+                  </div>
+                </div>
+              ) : null}
+
+              {room.status === "finished" && placements.length > 0 ? (
+                <div className="rounded-lg border border-sky-300/15 bg-sky-400/10 p-4">
+                  <div className="text-xs uppercase tracking-[0.25em] text-sky-100">Final results</div>
+                  <div className="mt-4 space-y-2">
+                    {placements.map((player, index) => (
+                      <div key={player.id} className="flex items-center justify-between gap-3 rounded-md border border-white/8 bg-black/20 px-3 py-2 text-sm">
+                        <div className="min-w-0">
+                          <div className="font-semibold text-white">{ordinalLabel(index + 1)}</div>
+                          <div className="truncate text-white/72">{player.name}</div>
+                        </div>
+                        <div className="shrink-0 text-xs uppercase tracking-[0.18em] text-white/45">
+                          {player.cardCount === 1 ? "1 card" : `${player.cardCount} cards`}
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 </div>
               ) : null}
